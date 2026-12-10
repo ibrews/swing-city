@@ -14,7 +14,7 @@
 //   cd ~/GH/swing-city && python3 -m http.server 8791 --bind 127.0.0.1 &
 //   NODE_MODULES=~/GH/isle-webxr/node_modules IWER_JS=~/GH/isle-webxr/node_modules/iwer/build/iwer.min.js \
 //     node tests/iwer-glasses.mjs http://127.0.0.1:8791/
-import { readFileSync } from 'node:fs';
+import { mkdirSync, readFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 const nm = process.env.NODE_MODULES;
 const { chromium } = nm ? await import(pathToFileURL(`${nm}/playwright/index.mjs`).href) : await import('playwright');
@@ -22,6 +22,7 @@ const { chromium } = nm ? await import(pathToFileURL(`${nm}/playwright/index.mjs
 const url = process.argv[2] || 'http://127.0.0.1:8791/';
 const iwer = readFileSync(process.env.IWER_JS, 'utf8');
 const outDir = process.env.TEST_OUTPUT || '.';
+mkdirSync(outDir, { recursive: true });
 const failures = [];
 const check = (name, ok, detail) => { console.log(`${ok ? 'PASS' : 'FAIL'}  ${name}${detail ? '  — ' + detail : ''}`); if (!ok) failures.push(name); };
 
@@ -44,7 +45,7 @@ await page.waitForSelector('#VRButton', { timeout: 30000 });
 await page.evaluate(() => { window.xrDevice.primaryInputMode = 'hand'; });
 await page.click('#VRButton');
 await page.waitForFunction(() => window.__sw.renderer.xr.isPresenting, null, { timeout: 30000 });
-await page.waitForFunction(() => window.__sw.renderer.xr.getSession().inputSources.length >= 3, null, { timeout: 10000 }).catch(() => {});
+await page.waitForFunction(() => window.__sw.renderer.xr.getSession().inputSources.length >= 3, null, { timeout: 10000 });
 await page.waitForTimeout(500);
 
 const sources = await page.evaluate(() => [...window.__sw.renderer.xr.getSession().inputSources].map(s => `${s.targetRayMode}${s.hand ? '+hand' : ''}`));
@@ -71,12 +72,21 @@ check('gazeDir follows the eyes (60° right of the head)', d.gaze && Math.abs(de
 check('the web aims with the eyes', d.web && d.gaze && Math.hypot(d.web.x - d.gaze.x, d.web.y - d.gaze.y, d.web.z - d.gaze.z) < 1e-6);
 
 // Turning the rig (snap turn / about-face) must carry the gaze with it.
-await page.evaluate(() => { window.__sw.cameraRig.rotation.y += Math.PI / 2; window.__sw.cameraRig.updateMatrixWorld(true); });
-await page.waitForTimeout(200);
-const turned = await dirs();
-check('gaze turns with the rig', turned.gaze && Math.abs(deg(wrap(yawOf(turned.gaze) - yawOf(turned.head))) + 60) < 3,
-  turned.gaze ? `gaze−head ${deg(wrap(yawOf(turned.gaze) - yawOf(turned.head))).toFixed(1)}°` : 'null');
-await page.evaluate(() => { window.__sw.cameraRig.rotation.y -= Math.PI / 2; window.__sw.cameraRig.updateMatrixWorld(true); });
+const turned = await page.evaluate(() => {
+  const s = window.__sw, rig = s.cameraRig;
+  const before = s.gazeDir();
+  const yaw = rig.rotation.y;
+  try {
+    rig.rotation.y = yaw + Math.PI / 2;
+    rig.updateMatrixWorld(true);
+    const after = s.gazeDir();
+    return before && after ? [Math.atan2(-before.x, -before.z), Math.atan2(-after.x, -after.z)] : null;
+  } finally {
+    rig.rotation.y = yaw;
+    rig.updateMatrixWorld(true);
+  }
+});
+check('gaze turns with the rig', turned && Math.abs(deg(wrap(turned[1] - turned[0])) - 90) < 3);
 
 // Walking still follows the head, not the eyes.
 const walk = await page.evaluate(async () => {

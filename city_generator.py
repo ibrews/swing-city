@@ -54,7 +54,21 @@ To change the city, edit CONFIG. To add a new kind of building or street
 furniture, copy one of the build_* functions and follow the same pattern.
 """
 
-import bpy, sys, os, math, random, mathutils
+import argparse
+import math
+import os
+import random
+import sys
+import tempfile
+
+try:
+    import bpy
+except ModuleNotFoundError as exc:
+    if exc.name != "bpy":
+        raise
+    bpy = None
+else:
+    import mathutils
 
 # ===========================================================================
 # CONFIG — every dial that shapes the city. Change these, not the logic.
@@ -116,13 +130,13 @@ def road_pos(k):
     return (k - 0.5) * PITCH - HALF
 
 
-ROADS = None  # filled in build_city(); list of all road centerline coords
+ROADS = [road_pos(k) for k in range(GRID_N + 1)]
 
 
-def near_intersection(v):
+def near_intersection(v, clearance=1.0):
     """True if coordinate v falls inside any crossing street's width (used to
     break dashed lines and keep parked cars out of intersections)."""
-    return any(abs(v - r) < STREET_W / 2 + 1.0 for r in ROADS)
+    return any(abs(v - r) < STREET_W / 2 + clearance for r in ROADS)
 
 
 def add_box(name, center, size, material=None):
@@ -192,7 +206,7 @@ def mat_windows(name, glow_rgb, lit=0.62):
     Lk.new(rowmod.outputs[0], rowlt.inputs[0])
     hadd = N.new("ShaderNodeMath"); hadd.operation = "ADD"
     Lk.new(sep.outputs["X"], hadd.inputs[0]); Lk.new(sep.outputs["Y"], hadd.inputs[1])
-    colmod = N.new("ShaderNodeMath"); colmod.operation = "MODULO"; colmod.inputs[1].default_value = Ph
+    colmod = N.new("ShaderNodeMath"); colmod.operation = "FLOORED_MODULO"; colmod.inputs[1].default_value = Ph
     Lk.new(hadd.outputs[0], colmod.inputs[0])
     collt = N.new("ShaderNodeMath"); collt.operation = "LESS_THAN"; collt.inputs[1].default_value = Ph * 0.5
     Lk.new(colmod.outputs[0], collt.inputs[0])
@@ -309,6 +323,10 @@ def setup_bloom(sc):
 
 def setup_render(sc, w, h, samples):
     sc.render.engine = "BLENDER_EEVEE"
+    sc.render.fps = 30
+    sc.render.fps_base = 1.0
+    sc.render.resolution_percentage = 100
+    sc.render.image_settings.file_format = "PNG"
     sc.render.resolution_x = w; sc.render.resolution_y = h
     try:
         sc.eevee.taa_render_samples = samples
@@ -440,8 +458,8 @@ def make_car(name, color):
         add_box(name + "_cabin",   (-0.1, 0, 0.68), (1.1, 0.85, 0.5), body),
         add_box(name + "_hl_l", (1.05, 0.30, 0.30), (0.12, 0.18, 0.18), head),
         add_box(name + "_hl_r", (1.05, -0.30, 0.30), (0.12, 0.18, 0.18), head),
-        add_box(name + "_tl_l", (-1.05, 0.30, 0.34), (0.10, 0.18, 0.16), tail),
-        add_box(name + "_tl_r", (-1.05, -0.30, 0.34), (0.10, 0.18, 0.16), tail),
+        add_box(name + "_tl_l", (-1.08, 0.30, 0.34), (0.10, 0.18, 0.16), tail),
+        add_box(name + "_tl_r", (-1.08, -0.30, 0.34), (0.10, 0.18, 0.16), tail),
     ]:
         p.parent = car
     return car
@@ -581,9 +599,11 @@ def build_traffic(rng):
                         if not in_box and not too_close and not lane_clash:
                             break
                         s = rng.uniform(-EDGE, EDGE)
+                    else:
+                        continue  # no safe space left for this car
                     lane_spawns.append(s)
                     turn_q = None
-                    if rng.random() < TURN_ODDS:
+                    if len(ROADS) > 2 and rng.random() < TURN_ODDS:
                         turn_q = rng.choice(ROADS[1:-1])   # turn at an interior crossing
                     car = {
                         "obj": make_car("Car_%s_%d_%d_%d" % (axis, k, (dirn+1)//2, ncar),
@@ -653,7 +673,9 @@ def _begin_arc(car):
 def _arc_state(arc):
     """Position + heading along the arc at its current progress."""
     r = arc["r"]
-    th = arc["th0"] - (arc["prog"] / r if r > 0 else 0)
+    if r <= 0:
+        raise ValueError("turn radius must be positive")
+    th = arc["th0"] - min(arc["prog"] / r, math.pi / 2)
     x = arc["cx"] + r * math.cos(th)
     y = arc["cy"] + r * math.sin(th)
     return x, y, th - math.pi / 2
@@ -677,8 +699,8 @@ def simulate_traffic(cars, frames):
             if c["arc"] is not None:
                 a = c["arc"]
                 a["prog"] += TURN_SPEED * dt
+                x, y, hd = _arc_state(a)
                 if a["prog"] >= a["r"] * math.pi / 2:      # turn complete
-                    x, y, hd = _arc_state(a)
                     c["axis"], c["dirn"] = a["new_axis"], a["new_dirn"]
                     if c["axis"] == "NS":
                         c["lane"], c["s"] = x, y
@@ -686,10 +708,8 @@ def simulate_traffic(cars, frames):
                         c["lane"], c["s"] = y, x
                     c["v"] = TURN_SPEED
                     c["arc"] = None
-                else:
-                    x, y, hd = _arc_state(a)
-                    frame.append((x, y, hd))
-                    continue
+                frame.append((x, y, hd))
+                continue
             # --- straight-line driving with braking/queuing ---
             d = _stop_distance(c, phase, lane_groups)
             if d is not None:
@@ -702,6 +722,8 @@ def simulate_traffic(cars, frames):
                 c["v"] = min(v_target, c["v"] + ACCEL * dt)
             else:
                 c["v"] = max(v_target, c["v"] - DECEL * dt)
+            if d is not None:
+                c["v"] = min(c["v"], max(0.0, d) / dt)
             c["s"] += c["dirn"] * c["v"] * dt
             # begin a right turn as we cross our turn entry on green — but
             # only into a CLEAR exit lane (a verified bug class: landing on
@@ -713,9 +735,7 @@ def simulate_traffic(cars, frames):
                 if 0 <= de < 1.2:
                     _begin_arc(c)
                     a = c["arc"]
-                    th_end = a["th0"] - math.pi / 2
-                    lx = a["cx"] + a["r"] * math.cos(th_end)
-                    ly = a["cy"] + a["r"] * math.sin(th_end)
+                    lx, ly, _ = _arc_state(dict(a, prog=a["r"] * math.pi / 2))
                     land_lane, land_s = ((lx, ly) if a["new_axis"] == "NS" else (ly, lx))
                     blocked = any(abs(os_ - land_s) < 5.0 for os_ in
                                   lane_groups.get((a["new_axis"], round(land_lane, 2)), ()))
@@ -760,9 +780,11 @@ def build_parked(rng):
             while placed < PARKED_PER_ROAD and tries < 80:
                 tries += 1
                 a = rng.uniform(-EDGE + 2, EDGE - 2)
-                if near_intersection(a) or any(abs(a - u) < 3.4 for u in used):
+                if near_intersection(a, CAR_LEN / 2 + 1.2) or any(abs(a - u) < 3.4 for u in used):
                     continue
                 side = rng.choice([1, -1])
+                if k == 0 or k == GRID_N:
+                    side = 1 if k == 0 else -1  # only the city-facing curb has a sidewalk
                 car = make_car("Parked_%s_%d_%d" % (axis, k, tries), rng.choice(CAR_COLORS))
                 if axis == "EW":
                     car.rotation_euler = (0, 0, 0 if rng.random() < 0.5 else math.pi)
@@ -826,11 +848,12 @@ def position_rain(rain, cam_pos, t):
 # Proportions (height 11->6.5, ~28 units of travel over 5s, gentle pitch-down
 # reveal) match the previously-approved corridor shot.
 # ===========================================================================
-WORLD_UP = mathutils.Vector((0, 0, 1))
-CAM_START = mathutils.Vector((0.0, -EDGE + 8.0, 11.0))
-CAM_END   = mathutils.Vector((0.0, -EDGE + 36.0, 6.5))
-CAM_FWD_START = mathutils.Vector((0.0, 1.0, -0.10)).normalized()
-CAM_FWD_END   = mathutils.Vector((0.0, 1.0, -0.30)).normalized()
+if bpy is not None:
+    WORLD_UP = mathutils.Vector((0, 0, 1))
+    CAM_START = mathutils.Vector((road_pos(GRID_N // 2), -EDGE + 8.0, 11.0))
+    CAM_END   = mathutils.Vector((road_pos(GRID_N // 2), -EDGE + 36.0, 6.5))
+    CAM_FWD_START = mathutils.Vector((0.0, 1.0, -0.10)).normalized()
+    CAM_FWD_END   = mathutils.Vector((0.0, 1.0, -0.30)).normalized()
 
 
 def level_rot(forward):
@@ -855,7 +878,7 @@ def setup_camera(sc):
 
 
 def camera_at(cam, i):
-    u = i / (FRAMES - 1)
+    u = i / max(1, FRAMES - 1)
     pos = CAM_START.lerp(CAM_END, u)
     fwd = CAM_FWD_START.lerp(CAM_FWD_END, u)
     M = level_rot(fwd); M.translation = pos
@@ -867,8 +890,15 @@ def camera_at(cam, i):
 # Main
 # ===========================================================================
 def build_city():
-    global ROADS
-    ROADS = [road_pos(k) for k in range(GRID_N + 1)]
+    if not all(math.isfinite(v) for v in (BLOCK_SIZE, STREET_W, LANE_HALF, SIDEWALK_W,
+                                           DASH_STEP, DASH_LEN, LIGHT_GREEN, LIGHT_ALLRED)):
+        raise ValueError("layout and timing values must be finite")
+    if GRID_N < 1 or LOTS_PER_SIDE < 1 or FRAMES < 1:
+        raise ValueError("GRID_N, LOTS_PER_SIDE and FRAMES must be positive")
+    if not (0 < LANE_HALF < STREET_W / 2 and 0 <= SIDEWALK_W < BLOCK_SIZE / 2):
+        raise ValueError("lanes must fit inside streets and lots inside blocks")
+    if not (0 < DASH_LEN <= DASH_STEP and LIGHT_GREEN > 0 and LIGHT_ALLRED >= 0):
+        raise ValueError("invalid dash spacing or signal timing")
     rng = random.Random(SEED)
     sc = reset_scene()
     setup_world_and_lights(sc)
@@ -889,16 +919,32 @@ def build_city():
 
 def render_animation(sc, cam, cars, states, rain, outdir):
     os.makedirs(outdir, exist_ok=True)
-    for i in range(FRAMES):
-        pos = camera_at(cam, i)
-        t = i / 30.0
-        apply_traffic(cars, states, i)
-        set_light_colors(t)
-        position_rain(rain, pos, t)
-        sc.render.filepath = os.path.join(outdir, "f%04d.png" % i)
-        bpy.ops.render.render(write_still=True)
-        if i % 25 == 0:
-            print("frame", i)
+    # Stage on the destination filesystem. A cancelled render or failed write
+    # must leave an existing good frame intact.
+    with tempfile.TemporaryDirectory(dir=outdir) as staging:
+        for i in range(FRAMES):
+            pos = camera_at(cam, i)
+            t = i / 30.0
+            apply_traffic(cars, states, i)
+            set_light_colors(t)
+            position_rain(rain, pos, t)
+            filename = "f%04d.png" % i
+            target = os.path.join(outdir, filename)
+            staged = os.path.join(staging, filename)
+            sc.render.filepath = staged
+            try:
+                result = bpy.ops.render.render(write_still=True)
+                if "FINISHED" not in result:
+                    raise OSError("render cancelled")
+                if not os.path.getsize(staged):
+                    raise OSError("render produced an empty frame")
+                os.replace(staged, target)
+            except (OSError, RuntimeError) as exc:
+                raise OSError(f"could not render {target}: {exc}") from exc
+            finally:
+                sc.render.filepath = target
+            if i % 25 == 0:
+                print("frame", i)
     print("CITY_RENDER_DONE", outdir, FRAMES)
 
 
@@ -908,7 +954,7 @@ def keyframe_animation(sc, cam, cars, states, rain):
     keyed every 3rd frame — it falls fast enough that interpolation between
     keys is invisible, and it keeps the key count sane.)"""
     for i in range(FRAMES):
-        camera_at(cam, i)
+        pos = camera_at(cam, i)
         t = i / 30.0
         cam.keyframe_insert(data_path="location", frame=i)
         cam.keyframe_insert(data_path="rotation_euler", frame=i)
@@ -918,11 +964,10 @@ def keyframe_animation(sc, cam, cars, states, rain):
             c["obj"].keyframe_insert(data_path="rotation_euler", frame=i)
         set_light_colors(t, keyframe_at=i)
         if i % 3 == 0:
-            pos = CAM_START.lerp(CAM_END, i / (FRAMES - 1))
             position_rain(rain, pos, t)
             for o, *_ in rain:
                 o.keyframe_insert(data_path="location", frame=i)
-    sc.frame_start = 0; sc.frame_end = FRAMES - 1; sc.frame_current = 0
+    sc.frame_start = 0; sc.frame_end = FRAMES - 1; sc.frame_set(0)
     print("CITY_KEYFRAME_DONE", FRAMES)
 
     def _view():
@@ -942,19 +987,47 @@ def keyframe_animation(sc, cam, cars, states, rain):
     bpy.app.timers.register(_view, first_interval=0.6)
 
 
-def main():
-    argv = sys.argv[sys.argv.index("--")+1:] if "--" in sys.argv else []
-    sc, cam, cars, states, rain = build_city()
-    if argv and argv[0] == "gui":
-        setup_render(sc, 960, 540, 32)
-        keyframe_animation(sc, cam, cars, states, rain)
-    else:
-        outdir = argv[0] if argv else "/tmp/city_frames"
-        w = int(argv[1]) if len(argv) > 1 else 960
-        h = int(argv[2]) if len(argv) > 2 else 540
-        samples = int(argv[3]) if len(argv) > 3 else 32
-        setup_render(sc, w, h, samples)
-        render_animation(sc, cam, cars, states, rain, outdir)
+def main(argv=None):
+    if argv is None:
+        # Blender owns the arguments before "--".
+        argv = sys.argv[1:] if bpy is None else []
+        if "--" in sys.argv:
+            argv = sys.argv[sys.argv.index("--") + 1:]
+    parser = argparse.ArgumentParser(usage="%(prog)s -- [gui | OUTDIR [W [H [SAMPLES]]]]")
+    parser.add_argument("outdir", nargs="?", default="/tmp/city_frames")
+    parser.add_argument("width", nargs="?", type=int, default=960)
+    parser.add_argument("height", nargs="?", type=int, default=540)
+    parser.add_argument("samples", nargs="?", type=int, default=32)
+    args = parser.parse_args(argv)
+    if args.outdir == "gui" and len(argv) != 1:
+        parser.error("gui takes no render arguments")
+    if not args.outdir:
+        parser.error("output directory cannot be empty")
+    if not (4 <= args.width <= 65536 and 4 <= args.height <= 65536):
+        parser.error("Blender render dimensions must be between 4 and 65536")
+    if args.samples < 1:
+        parser.error("samples must be positive")
+    if bpy is None:
+        parser.error("run this script with Blender's --python option")
+    max_samples = bpy.context.scene.eevee.bl_rna.properties["taa_render_samples"].hard_max
+    if args.samples > max_samples:
+        parser.error(f"samples must be at most {max_samples}")
+    try:
+        if args.outdir != "gui":
+            outdir = os.path.abspath(args.outdir)
+            os.makedirs(outdir, exist_ok=True)
+            # Check actual write access before replacing the scene.
+            with tempfile.TemporaryFile(dir=outdir):
+                pass
+        sc, cam, cars, states, rain = build_city()
+        setup_render(sc, args.width, args.height, args.samples)
+        if args.outdir == "gui":
+            keyframe_animation(sc, cam, cars, states, rain)
+        else:
+            render_animation(sc, cam, cars, states, rain, outdir)
+    except OSError as exc:
+        parser.exit(1, f"{parser.prog}: {exc}\n")
 
 
-main()
+if __name__ == "__main__":
+    main()

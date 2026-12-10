@@ -353,15 +353,15 @@
 <script>
 // If ANYTHING breaks (CDN unreachable, shader compile, script error), say so
 // on the start screen instead of silently ignoring clicks.
-addEventListener('error', e => {
+function showLoadError(message) {
   const el = document.querySelector('#start div');
-  if (el) el.innerHTML = '<h1>SWING CITY</h1>load error:<br><b>' +
-    (e.message || e.type) + '</b><br>' + (e.filename || '') + ':' + (e.lineno || '');
-}, true);
-addEventListener('unhandledrejection', e => {
-  const el = document.querySelector('#start div');
-  if (el) el.innerHTML = '<h1>SWING CITY</h1>load error:<br><b>' + e.reason + '</b>';
-});
+  if (!el) return;
+  const title = document.createElement('h1');
+  title.textContent = 'SWING CITY';
+  el.replaceChildren(title, 'load error: ' + message);
+}
+addEventListener('error', e => showLoadError((e.message || e.type) + ' ' + (e.filename || '') + ':' + (e.lineno || '')), true);
+addEventListener('unhandledrejection', e => showLoadError(String(e.reason)));
 </script>
 <script type="importmap">
 { "imports": {
@@ -1779,7 +1779,7 @@ for (let i = 0; i < GRID_N; i++) for (let j = 0; j < GRID_N; j++) {
   const w = new THREE.Mesh(new THREE.BoxGeometry(BLOCK_SIZE, 0.1, BLOCK_SIZE), walkMat);
   w.position.set(blockCenter(i), 0.05, blockCenter(j)); scene.add(w);
 }
-const nearIntersection = v => ROADS.some(r => Math.abs(v - r) < STREET_W / 2 + 1.0);
+const nearIntersection = (v, clearance = 1) => ROADS.some(r => Math.abs(v - r) < STREET_W / 2 + clearance);
 const dashes = [];
 for (const p of ROADS) {
   for (let d = -EDGE; d < EDGE; d += DASH_STEP) {
@@ -1897,6 +1897,7 @@ for (const p of ROADS) for (const axis of ['NS', 'EW']) for (const dirn of [1, -
     let s = -EDGE + (2 * EDGE / CARS_PER_LANE) * n + uniform(0, 2 * EDGE / CARS_PER_LANE * 0.4);
     if (dirn < 0) s = -s;
     const vt = rollVehicleType();
+    let safeSpawn = false;
     for (let tries = 0; tries < 80; tries++) {   // spawn sanitation (see .py)
       const inBox = ROADS.some(q => Math.abs(s - q) < STREET_W / 2 + 1.4);
       // MAX_VEHICLE_LEN buffer (not per-pair length) since spawns[] doesn't track
@@ -1908,14 +1909,15 @@ for (const p of ROADS) for (const axis of ['NS', 'EW']) for (const dirn of [1, -
         const dl = dirn * ((q - dirn * (STREET_W / 2 + 0.8)) - s);
         if (dl > 0 && dl < 7) tooClose = true;
       }
-      if (!inBox && !clash && !tooClose) break;
+      if (!inBox && !clash && !tooClose) { safeSpawn = true; break; }
       s = uniform(-EDGE, EDGE);
     }
+    if (!safeSpawn) continue;
     spawns.push(s);
     cars.push({
       obj: makeCarMesh(choice(CAR_COLORS), vt), axis, dirn, lane, s,
       v: CAR_SPEED * uniform(0.6, 1.0),
-      turnQ: rng() < TURN_ODDS ? choice(ROADS.slice(1, -1)) : null, arc: null,
+      turnQ: ROADS.length > 2 && rng() < TURN_ODDS ? choice(ROADS.slice(1, -1)) : null, arc: null,
       knocked: null,
       type: vt.key, len: vt.len, solidR: vt.solidR, knockR: vt.knockR,
       knockSpeedMult: vt.knockSpeedMult, mass: vt.mass,
@@ -1932,8 +1934,10 @@ const parkedCars = [];
     const used = [];
     for (let placed = 0, tries = 0; placed < PARKED_PER_ROAD && tries < 80; tries++) {
       const a = uniform(-EDGE + 2, EDGE - 2);
-      if (nearIntersection(a) || used.some(u => Math.abs(a - u) < 3.4)) continue;
-      const side = choice([1, -1]);
+      if (nearIntersection(a, MAX_VEHICLE_LEN / 2 + 1.3) || used.some(u => Math.abs(a - u) < MAX_VEHICLE_LEN + 0.1)) continue;
+      let side = choice([1, -1]);
+      if (p === ROADS[0]) side = 1;
+      if (p === ROADS[ROADS.length - 1]) side = -1;
       const vt = rollVehicleType();
       const obj = makeCarMesh(choice(CAR_COLORS), vt);
       if (axis === 'EW') { obj.rotation.y = rng() < 0.5 ? 0 : Math.PI; obj.position.set(a, 0, p + side * off); }
@@ -2297,7 +2301,7 @@ for (let i = 0; i < GRID_N; i++) for (let j = 0; j < GRID_N; j++) {
     mesh.position.set(blockCenter(i) + uniform(-4, 4), baseY, blockCenter(j) + uniform(-4, 4));
     if (!isGroundOrb) mesh.scale.setScalar(1.5);
     scene.add(mesh);
-    pickups.push({ mesh, ring, baseY, phase: uniform(0, 6.28), got: false, type: type.key, color: type.color, world: !!type.world });
+    pickups.push({ mesh, ring, baseY, spawnPos: mesh.position.clone(), phase: uniform(0, 6.28), got: false, type: type.key, color: type.color, world: !!type.world });
   }
 }
 // CORRECTED (Alex: "why does it say there are 1435 orbs? I thought we
@@ -2347,7 +2351,7 @@ function beginArc(c) {
   c.turnQ = null;
 }
 const arcState = a => {
-  const th = a.th0 - a.prog / a.r;
+  const th = a.th0 - Math.min(a.prog / a.r, Math.PI / 2);
   return [a.cx + a.r * Math.cos(th), a.cz + a.r * Math.sin(th), th - Math.PI / 2];
 };
 function stepTraffic(t, dt) {
@@ -2355,7 +2359,7 @@ function stepTraffic(t, dt) {
   nsHeadMat.color.copy(phase === 'NS' ? GREEN : RED);
   ewHeadMat.color.copy(phase === 'EW' ? GREEN : RED);
   const lanes = new Map();
-  for (const c of cars) if (!c.arc) {
+  for (const c of cars) if (!c.arc && !c.knocked) {
     const k = c.axis + ',' + c.lane.toFixed(2);
     if (!lanes.has(k)) lanes.set(k, []);
     // Store length alongside position -- trucks are longer than sedans, so the
@@ -2367,16 +2371,14 @@ function stepTraffic(t, dt) {
     if (c.knocked) continue;   // tumble physics owns this car right now (see stepKnocked)
     if (c.arc) {
       c.arc.prog += TURN_SPEED * dt;
+      const [x, z, hd] = arcState(c.arc);
+      c.obj.position.set(x, 0, z); c.obj.rotation.y = -hd;
       if (c.arc.prog >= c.arc.r * Math.PI / 2) {
-        const [x, z] = arcState(c.arc);
         c.axis = c.arc.nAxis; c.dirn = c.arc.nDirn;
         if (c.axis === 'NS') { c.lane = x; c.s = z; } else { c.lane = z; c.s = x; }
         c.v = TURN_SPEED; c.arc = null;
-      } else {
-        const [x, z, hd] = arcState(c.arc);
-        c.obj.position.set(x, 0, z); c.obj.rotation.y = -hd;   // three: Y-up, CW flip
-        continue;
       }
+      continue;
     }
     let dStop = null;
     const stopOff = STREET_W / 2 + 0.8;
@@ -2396,10 +2398,17 @@ function stepTraffic(t, dt) {
     const vAllow = dStop !== null ? Math.sqrt(Math.max(0, 2 * DECEL * Math.max(dStop - 0.3, 0))) : CAR_SPEED;
     const vT = Math.min(CAR_SPEED, vAllow);
     c.v = c.v < vT ? Math.min(vT, c.v + ACCEL * dt) : Math.max(vT, c.v - DECEL * dt);
+    if (dStop !== null && dt > 0) c.v = Math.min(c.v, Math.max(0, dStop) / dt);
     c.s += c.dirn * c.v * dt;
     if (c.turnQ !== null && phase === c.axis) {
       const de = c.dirn * (c.s - (c.turnQ - c.dirn * STREET_W / 2));
-      if (de >= 0 && de < 1.2) { beginArc(c); continue; }
+      if (de >= 0 && de < 1.2) {
+        beginArc(c);
+        const [x, z] = arcState({ ...c.arc, prog: c.arc.r * Math.PI / 2 });
+        const [lane, along] = c.arc.nAxis === 'NS' ? [x, z] : [z, x];
+        const exits = lanes.get(c.arc.nAxis + ',' + lane.toFixed(2)) || [];
+        if (exits.some(o => Math.abs(o.s - along) < (o.len + c.len) / 2 + MIN_GAP + 1.2)) c.arc = null;
+      }
       if (de >= 1.2) c.turnQ = null;
     }
     if (c.dirn * c.s > EDGE + 5) c.s = -c.dirn * (EDGE + 5);
@@ -3725,7 +3734,7 @@ function reportPowerKill(victimId) {
 }
 function nearestRemoteHit(pos, radius) {
   for (const [id, rp] of remotePlayers) {
-    if (pos.distanceTo(rp.body.position.clone().add(new THREE.Vector3(0, 1, 0))) < radius) return id;
+    if (rp.body.visible && pos.distanceTo(rp.body.position.clone().add(new THREE.Vector3(0, 1, 0))) < radius) return id;
   }
   return null;
 }
@@ -3806,6 +3815,7 @@ function stepEnergyBlast(dt, p) {
     const hit = raycaster.intersectObjects(buildingChunkMeshes, false)[0];   // chunked -- see buildingChunkMeshes; result stays distance-sorted
     let range = hit ? hit.distance : ENERGY_BEAM_RANGE;
     for (const [id, rp] of remotePlayers) {
+      if (!rp.body.visible) continue;
       const toRp = rp.body.position.clone().sub(p.pos);
       const along = toRp.dot(dir);
       if (along <= 0 || along > range) continue;
@@ -4113,7 +4123,18 @@ function resetGame() {
   score = 0; scoreEl.textContent = 0;
   orbCategoryCollected.points = orbCategoryCollected.powerup = orbCategoryCollected.special = 0;
   renderOrbBreakdown();
-  for (const pk of pickups) { pk.got = false; pk.mesh.visible = true; }
+  for (const pk of pickups) {
+    pk.got = false;
+    pk.mesh.visible = true;
+    pk.mesh.position.copy(pk.spawnPos);
+    pk.baseY = pk.spawnPos.y;
+  }
+  for (const coin of rooftopCoins) {
+    coin.userData.got = false;
+    coin.visible = true;
+  }
+  playerKillCount = 0;
+  updateLeaderboard();
   for (const entry of parkedCars) if (entry.knocked) { entry.knocked = null; entry.obj.position.copy(entry.origPos); entry.obj.rotation.set(0, entry.origRot, 0); }
   for (const entry of cars) if (entry.knocked) { entry.knocked = null; }
   for (const part of explosionParts) part.mesh.visible = false;
@@ -4756,10 +4777,10 @@ function sendAnalytics() {
   analyticsOrbsSinceReport = 0;
 }
 addEventListener('error', e => {
-  analyticsErrors.push(`${e.message || e.type} @ ${e.filename || '?'}:${e.lineno || '?'}`.slice(0, 200));
+  if (analyticsErrors.length < 20) analyticsErrors.push(`${e.message || e.type} @ ${e.filename || '?'}:${e.lineno || '?'}`.slice(0, 200));
 });
 addEventListener('unhandledrejection', e => {
-  analyticsErrors.push(String(e.reason).slice(0, 200));
+  if (analyticsErrors.length < 20) analyticsErrors.push(String(e.reason).slice(0, 200));
 });
 // PORTHOLE REVEAL (see #portholeReveal CSS comment) -- grows a soft-
 // edged circular hole from nothing to fully covering the viewport,
@@ -4896,6 +4917,7 @@ initialsInput.addEventListener('input', () => {
     initialsInput.classList.add('blocked');
     setTimeout(() => initialsInput.classList.remove('blocked'), 500);
     refreshMyNameTag();
+    updateLeaderboard();
     return;
   }
   initialsInput.value = v;
@@ -4905,6 +4927,7 @@ initialsInput.addEventListener('input', () => {
     else localStorage.removeItem(CALLSIGN_STORAGE_KEY);
   } catch (e) { /* localStorage unavailable -- callsign just won't persist this session */ }
   refreshMyNameTag();
+  updateLeaderboard();
 });
 // Entering VR via the VRButton is its own "start the game" gesture -- run
 // the same unlock/hide-overlay/start-music side effects the desktop click
@@ -5287,7 +5310,7 @@ function stepArmSwingPhysics(dt) {
   }
   if (mpSocket && mpSocket.readyState === WebSocket.OPEN) {
     for (const [id, rp] of remotePlayers) {
-      if (xrLeftGripCur.distanceTo(rp.body.position) < ARM_SWING_RADIUS) {
+      if (rp.body.visible && xrLeftGripCur.distanceTo(rp.body.position) < ARM_SWING_RADIUS) {
         mpSocket.send(JSON.stringify({ type: 'armpush', victimId: id, dir: [dir.x, dir.y, dir.z], speed }));
       }
     }
@@ -6343,7 +6366,24 @@ function getLeaderboardEntries() {
   entries.sort((a, b) => b.score - a.score);
   return entries;
 }
-function hexColor(n) { return '#' + (n != null ? n : 0x9fe8ff).toString(16).padStart(6, '0'); }
+function hexColor(n) { return '#' + (Number.isInteger(n) && n >= 0 && n <= 0xffffff ? n : 0x9fe8ff).toString(16).padStart(6, '0'); }
+
+function drawBoardRows(element, title, entries) {
+  const header = document.createElement('b');
+  header.textContent = title;
+  element.replaceChildren(header);
+  entries.forEach((e, i) => {
+    const row = document.createElement('div');
+    row.className = 'row';
+    const name = document.createElement('span');
+    name.style.color = hexColor(e.color);
+    name.textContent = `${i + 1}. ${e.initials || '???'}${e.isMe ? ' (you)' : ''}`;
+    const points = document.createElement('span');
+    points.textContent = e.score;
+    row.append(name, points);
+    element.append(row);
+  });
+}
 // Pause (#start, reused via openMenu) and game-over screens each got their
 // own mirror of the same leaderboard HTML (Alex: leaderboards should be
 // clearly visible on both, on every platform) -- the flat #leaderboard/
@@ -6360,9 +6400,7 @@ function mirrorBoardsToOverlays() {
 function updateLeaderboard() {
   if (!MULTIPLAYER_URL) return;
   const entries = getLeaderboardEntries();
-  leaderboardEl.innerHTML = '<b>SESSION LEADERBOARD</b>' + entries.slice(0, 8).map((e, i) =>
-    `<div class="row"><span style="color:${hexColor(e.color)}">${i + 1}. ${e.initials || '???'}${e.isMe ? ' (you)' : ''}</span><span>${e.score}</span></div>`
-  ).join('');
+  drawBoardRows(leaderboardEl, 'SESSION LEADERBOARD', entries.slice(0, 8));
   billboardPanel.redraw(drawLeaderboardPanel(entries));
   vrWristPanel.redraw(drawArmTopPanel(entries, 'SESSION #1', '#4dff88'));   // visibility owned by updateXRArms()
   mirrorBoardsToOverlays();
@@ -6402,6 +6440,7 @@ function updateLeaderboard() {
     }
   } else {
     leaderCrown.visible = false;
+    lastLeaderId = null;
   }
   // Daily leaderboard entry: report OUR OWN score only when it just beat our
   // own prior-reported best (never on every tick -- that'd spam the DO's
@@ -6427,10 +6466,7 @@ function showLeaderBanner(name, points) {
 const dailyboardEl = document.getElementById('dailyboard');
 let lastDailyScoreSent = 0;
 function renderDailyboard(entries, date) {
-  const html = `<b>DAILY LEADERBOARD ${date || ''}</b>` + entries.slice(0, 20).map((e, i) =>
-    `<div class="row"><span style="color:${hexColor(e.color)}">${i + 1}. ${e.initials || '???'}</span><span>${e.score}</span></div>`
-  ).join('');
-  dailyboardEl.innerHTML = html;
+  drawBoardRows(dailyboardEl, 'DAILY LEADERBOARD ' + (date || ''), entries);
   vrDailyPanel.redraw(drawArmTopPanel(entries, 'DAILY #1', '#ffcf6b'));
   mirrorBoardsToOverlays();
 }
@@ -6511,12 +6547,38 @@ function makeRemotePlayerMesh(color) {
   return { body, coatSegs, webLine: webLine2, webLineGeo: webLineGeo2, webLineMat: webLineMat2, nameTag };
 }
 
+function removeRemotePlayer(id) {
+  const rp = remotePlayers.get(id);
+  knownPlayerIds.delete(id);
+  if (!rp) return;
+  if (leaderCrown.parent === rp.body) scene.add(leaderCrown);
+  rp.nameTag.sprite.material.map.dispose();
+  rp.nameTag.sprite.material.dispose();
+  rp.nameTag.sprite.removeFromParent(); // sprites share their geometry
+  rp.body.traverse(node => node.geometry?.dispose());
+  rp.body.material.dispose();
+  rp.body.chestMat.dispose();
+  rp.webLineGeo.dispose();
+  rp.webLineMat.dispose();
+  scene.remove(rp.body, rp.webLine);
+  for (const { mesh, segMat, liningMat } of rp.coatSegs) {
+    mesh.traverse(node => node.geometry?.dispose());
+    segMat.dispose();
+    liningMat.dispose();
+    scene.remove(mesh);
+  }
+  remotePlayers.delete(id);
+}
+
+const netVector = (v, limit = 1e6) => Array.isArray(v) && v.length === 3 && v.every(n => Number.isFinite(n) && Math.abs(n) <= limit);
 function connectMultiplayer() {
   if (!MULTIPLAYER_URL) return;
-  mpSocket = new WebSocket(MULTIPLAYER_URL);
+  try { mpSocket = new WebSocket(MULTIPLAYER_URL); }
+  catch { return; } // an invalid optional relay URL must still allow solo play
   mpSocket.addEventListener('message', e => {
     let msg; try { msg = JSON.parse(e.data); } catch { return; }
-    if (msg.type === 'welcome') {
+    if (!msg || typeof msg.type !== 'string') return;
+    if (msg.type === 'welcome' && typeof msg.id === 'string' && Number.isInteger(msg.color)) {
       myId = msg.id;
       myColor = msg.color;
       // Own web line switches from the single-player white to the color
@@ -6531,16 +6593,20 @@ function connectMultiplayer() {
       leaderboardEl.style.display = 'block';
       updateLeaderboard();
       dailyboardEl.style.display = 'block';
-    } else if (msg.type === 'join' && msg.id !== myId) {
+    } else if (msg.type === 'join' && typeof msg.id === 'string' && msg.id !== myId) {
       // Someone connected but hasn't sent a position yet -- count them
       // immediately rather than waiting for their first 'state' (which is
       // what actually spawns their avatar). Total should reflect who's in
       // the room, not just who's currently rendered.
       knownPlayerIds.add(msg.id);
       updatePlayerCount();
-    } else if (msg.type === 'state' && msg.id !== myId) {
+    } else if (msg.type === 'state' && typeof msg.id === 'string' && msg.id !== myId) {
+      if (!Number.isInteger(msg.color) || !netVector(msg.pos) || !Number.isFinite(msg.yaw) || (msg.anchor != null && !netVector(msg.anchor))) return;
       const nowMs = performance.now();
       let rp = remotePlayers.get(msg.id);
+      const initials = typeof msg.initials === 'string' ? msg.initials.slice(0, 3) : '';
+      const points = Number.isSafeInteger(msg.score) ? msg.score : 0;
+      const boardChanged = !rp || rp.initials !== initials || rp.score !== points;
       if (!rp) {
         // color comes from the server (assigned once, at connect time --
         // see multiplayer/worker.js) and rides along on every state
@@ -6576,6 +6642,8 @@ function connectMultiplayer() {
         const dtNet = (nowMs - rp.lastStateTime) / 1000;
         if (dtNet > 0.02 && dtNet < 0.5) {
           rp.netVel.set(msg.pos[0], msg.pos[1], msg.pos[2]).sub(rp.targetPos).divideScalar(dtNet);
+        } else if (dtNet >= 0.5) {
+          rp.netVel.set(0, 0, 0);
         }
         rp.lastStateTime = nowMs;
       }
@@ -6586,19 +6654,13 @@ function connectMultiplayer() {
       // initials rarely change -- only touch the name-tag texture (and
       // redraw the leaderboard) when something actually changed, not
       // every ~15Hz packet.
-      if (rp.initials !== (msg.initials || '') && rp.nameTag) rp.nameTag.redraw(drawNameTag(msg.initials || '', rp.color));
-      rp.initials = msg.initials || '';
-      rp.score = typeof msg.score === 'number' ? msg.score : 0;
+      if (rp.initials !== initials) rp.nameTag.redraw(drawNameTag(initials, rp.color));
+      rp.initials = initials;
+      rp.score = points;
       rp.kills = typeof msg.kills === 'number' ? msg.kills : 0;
-      updateLeaderboard();
+      if (boardChanged) updateLeaderboard();
     } else if (msg.type === 'leave') {
-      const rp = remotePlayers.get(msg.id);
-      if (rp) {
-        scene.remove(rp.body, rp.webLine);
-        for (const seg of rp.coatSegs) scene.remove(seg.mesh);
-        remotePlayers.delete(msg.id);
-      }
-      knownPlayerIds.delete(msg.id);
+      removeRemotePlayer(msg.id);
       updatePlayerCount();
       updateLeaderboard();   // departed player should vanish from the board immediately, and a new #1 may now apply
     } else if (msg.type === 'jousted' || msg.type === 'poked') {
@@ -6615,7 +6677,7 @@ function connectMultiplayer() {
         const rp = remotePlayers.get(msg.victimId);
         if (rp) explode(rp.body.position);
       }
-    } else if (msg.type === 'knocked' && msg.victimId === myId && !gameOver && !myEffectActive('invincible')) {
+    } else if (msg.type === 'knocked' && netVector(msg.dir, 1.000001) && (msg.momentum == null || Number.isFinite(msg.momentum)) && msg.victimId === myId && !gameOver && !myEffectActive('invincible')) {
       // A knock only ever arrives naming YOU -- the attacker's client
       // detected the hit (it can't move your physics directly, there's no
       // server authority here, so it reports and your own client applies
@@ -6634,7 +6696,7 @@ function connectMultiplayer() {
       // naturally ("YOU just became the leader" looks the same as everyone
       // else's view of it).
       showLeaderBanner(msg.initials, msg.score);
-    } else if (msg.type === 'pickup' && Array.isArray(msg.pos)) {
+    } else if (msg.type === 'pickup' && netVector(msg.pos) && Number.isFinite(msg.amount)) {
       // Remote player's pickup -- excluded from the sender server-side (it
       // already played its own sfx/popup locally), so this only ever fires
       // for OTHER players' collections.
@@ -6642,12 +6704,14 @@ function connectMultiplayer() {
       spawnScorePopup(new THREE.Vector3(msg.pos[0], msg.pos[1], msg.pos[2]), msg.amount);
     } else if (msg.type === 'today') {
       // Distinct from the live session PLAYERS count above -- a running
-      // count of unique CONNECTIONS today (see recordTodayPlayer in
-      // worker.js), broadcast to everyone whenever a new connection joins.
+      // count of unique CONNECTIONS today (see Room.fetch in worker.js), broadcast to everyone whenever a new connection joins.
       playersTodayEl.textContent = msg.count;
-    } else if (msg.type === 'dailyboard') {
-      renderDailyboard(msg.entries, msg.date);
-    } else if (msg.type === 'poweractivated') {
+    } else if (msg.type === 'dailyboard' && Array.isArray(msg.entries)) {
+      const rows = msg.entries.slice(0, 20)
+        .filter(row => row && typeof row.initials === 'string' && Number.isFinite(row.score))
+        .map(row => ({ initials: row.initials.slice(0, 3), score: row.score, color: Number.isInteger(row.color) ? row.color : 0x9fe8ff }));
+      renderDailyboard(rows, typeof msg.date === 'string' ? msg.date : '');
+    } else if (msg.type === 'poweractivated' && typeof msg.name === 'string' && Object.hasOwn(EFFECT_NAMES, msg.name)) {
       // Solo announcements are excluded-from-sender server-side (the
       // trigger already applied+announced locally, see triggerSoloEffect),
       // so this only ever fires for OTHER players' solo triggers, and for
@@ -6679,7 +6743,7 @@ function connectMultiplayer() {
       const victimColor = msg.victimId === myId ? myColor : (remotePlayers.get(msg.victimId)?.color ?? null);
       if (msg.victimId === myId) activeEffects.shrunk = EFFECT_DURATION;
       showPowerBanner(`${colorLabel(msg.byColor)} SHRUNK ${colorLabel(victimColor)}!!`);
-    } else if (msg.type === 'armpushed' && msg.victimId === myId && Array.isArray(msg.dir)) {
+    } else if (msg.type === 'armpushed' && msg.victimId === myId && netVector(msg.dir, 1.000001) && (msg.speed == null || Number.isFinite(msg.speed))) {
       // LEFT-ARM SWING PHYSICS (see stepArmSwingPhysics) -- attacker's
       // client already computed direction/speed from their own hand
       // velocity; this client (the victim) just applies the kick to its
@@ -6689,7 +6753,21 @@ function connectMultiplayer() {
       player.vel.addScaledVector(new THREE.Vector3(msg.dir[0], msg.dir[1], msg.dir[2]), kick);
     }
   });
-  mpSocket.addEventListener('close', () => { mpSocket = null; setTimeout(connectMultiplayer, 3000); });
+  mpSocket.addEventListener('close', () => {
+    mpSocket = null;
+    for (const id of remotePlayers.keys()) removeRemotePlayer(id);
+    knownPlayerIds.clear();
+    myId = myColor = lastLeaderId = null;
+    lastDailyScoreSent = 0;
+    updatePlayerCount();
+    updateLeaderboard();
+    playerCountEl.style.display = 'none';
+    spidey.material.color.setHex(0x12172c);
+    spidey.chestMat.color.setHex(0x12172c);
+    webLineMat.color.setHex(0xeaf6ff);
+    refreshMyNameTag();
+    setTimeout(connectMultiplayer, 3000);
+  });
   mpSocket.addEventListener('error', () => { try { mpSocket.close(); } catch (e) {} });
 }
 connectMultiplayer();
@@ -6735,7 +6813,8 @@ function stepMultiplayer(dt, p) {
     rp.body.position.lerp(predictedRemotePos, Math.min(1, dt * 16));
     rp.body.rotation.y = rp.targetYaw;
     rp.vel.copy(rp.body.position).sub(rp.prevPos).divideScalar(Math.max(dt, 1e-4));
-    stepCoatFor(rp.coatSegs, rp.body.position, rp.vel, coatLengthFor(rp.kills), remoteScale);
+    if (rp.body.visible) stepCoatFor(rp.coatSegs, rp.body.position, rp.vel, coatLengthFor(rp.kills), remoteScale);
+    else for (const seg of rp.coatSegs) seg.mesh.visible = false;
     // REMOTE POWER-UP APPEARANCE (same rules as the local player's
     // updatePowerupAppearance: identity color untouched, pulsing emissive
     // glow + one cape segment recolored per stacked effect). rp.effects
@@ -6756,7 +6835,7 @@ function stepMultiplayer(dt, p) {
       rp.coatSegs[ci].segMat.color.setHex(ci < rpStack ? POWERUP_STACK_COLORS[Math.min(ci, POWERUP_STACK_COLORS.length - 1)] : coatMat.color.getHex());
     }
     rp.body.stick.scale.y = (rp.effects.longlance > 0) ? 5 : 1;   // LONG LANCE replicated the same way as the glow/cape above
-    if (rp.anchorPos) {
+    if (rp.body.visible && rp.anchorPos) {
       rp.webLine.visible = true;
       rp.webLineGeo.setPositions([rp.body.position.x, rp.body.position.y, rp.body.position.z, rp.anchorPos.x, rp.anchorPos.y, rp.anchorPos.z]);
     } else rp.webLine.visible = false;
@@ -6769,7 +6848,7 @@ function stepMultiplayer(dt, p) {
     // close by at real speed (not just idling nearby), gated by a
     // per-player cooldown so someone lingering at the edge of range
     // doesn't spam it every frame.
-    if (p.pos.distanceTo(rp.body.position) < WHOOSH_RADIUS && rp.vel.length() > WHOOSH_MIN_SPEED &&
+    if (rp.body.visible && p.pos.distanceTo(rp.body.position) < WHOOSH_RADIUS && rp.vel.length() > WHOOSH_MIN_SPEED &&
         !playerWhooshCooldowns.has(id)) {
       sfxWhoosh(rp.body.position);
       playerWhooshCooldowns.set(id, WHOOSH_COOLDOWN);
@@ -6783,6 +6862,7 @@ function stepMultiplayer(dt, p) {
   const fireTouch = myEffectActive('fire');
   const shrinkCharged = myEffectActive('shrinktag');
   if (!gameOver && !ghosting) for (const [id, rp] of remotePlayers) {
+    if (!rp.body.visible) continue;
     const dx = p.pos.x - rp.body.position.x, dz = p.pos.z - rp.body.position.z;
     const dist = Math.hypot(dx, dz);
     const heightAbove = p.pos.y - rp.body.position.y;
@@ -6968,7 +7048,7 @@ function loop(now) {
   stepWeather(worldDt);
   stepRain(player.pos, simT);
   stepWind(player.pos, player.vel, myEffectActive('fly'), simT, windBoostActive);
-  stepRooftopCoins(simT, player);
+  stepRooftopCoins(simT, gameOver ? null : player);
   stepSpotlights(dt);
   stepScorePopups(dt);
   updateBloom(player.pos.y, player.onGround);
