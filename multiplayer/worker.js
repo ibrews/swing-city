@@ -46,256 +46,214 @@ function hslToHex(h, s, l) {
 const EST_FMT = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/New_York', year: 'numeric', month: '2-digit', day: '2-digit' });
 function estDateKey() { return EST_FMT.format(new Date()); }
 
+const ROOM_CAPACITY = 32;
+const MAX_MESSAGES_PER_SECOND = 60; // normal state updates run at 15 Hz
+const MAX_FRAME_BYTES = 32 * 1024;
+const encoder = new TextEncoder();
+const bounded = (n, limit) => Number.isFinite(n) && Math.abs(n) <= limit;
+const vector = (v, limit = 1e6) => Array.isArray(v) && v.length === 3 && v.every(n => bounded(n, limit));
+const validScore = n => Number.isSafeInteger(n) && n >= 0;
+const initialsOf = s => typeof s === 'string' ? s.slice(0, 3).toUpperCase().slice(0, 3) : '';
+const effects = new Set([
+  'giant', 'tiny', 'fly', 'lowg', 'speed', 'superjump', 'invincible', 'fire',
+  'energyblast', 'pong', 'bomber', 'ghost', 'webanywhere', 'magnet', 'confetti',
+  'zombiesummon', 'disco', 'slow', 'shrinktag', 'shrunk', 'torusext', 'longlance',
+]);
+const hitTypes = new Map([
+  ['joust', 'jousted'], ['poke', 'poked'], ['powerkill', 'powerkilled'],
+  ['shrinktag', 'shrinktagged'], ['knock', 'knocked'], ['armpush', 'armpushed'],
+]);
+
+// Retaining the top 20 is sufficient: scores only increase, and clients
+// only see these rows. Also handles the original uncapped daily records.
+function rankedBoard(board) {
+  return Object.entries(board || {}).filter(([, row]) => row && validScore(row.score))
+    .sort(([, a], [, b]) => b.score - a.score).slice(0, 20);
+}
+
 export class Room {
   constructor(state, env) {
     this.state = state;
     this.env = env;
   }
 
-  async loadDailyBoard() {
-    const dateKey = estDateKey();
-    const board = (await this.state.storage.get('daily:' + dateKey)) || {};
-    return { dateKey, board };
+  sockets(tag) {
+    return this.state.getWebSockets(tag).filter(ws => ws.readyState === 1);
   }
 
-  dailyTop(board) {
-    return Object.values(board).sort((a, b) => b.score - a.score).slice(0, 20);
-  }
-
-  // "Players today" (a distinct HUD stat from the live session PLAYERS
-  // count) -- same date-keyed storage pattern as the daily leaderboard
-  // above, but tracking distinct CONNECTIONS rather than scores. No real
-  // login identity exists in this game (see file header -- pure relay, no
-  // auth), so "unique" here means unique connection id; a reload or
-  // reconnect is a new id and counts again, same tradeoff the daily
-  // leaderboard already makes by being keyed on connection id too.
-  async recordTodayPlayer(id) {
-    const dateKey = estDateKey();
-    const key = 'today:' + dateKey;
-    const ids = (await this.state.storage.get(key)) || [];
-    if (!ids.includes(id)) {
-      ids.push(id);
-      await this.state.storage.put(key, ids);
-    }
-    return ids.length;
-  }
-
-  // SESSION ANALYTICS (Alex: "good logging from all sessions... play time,
-  // how many orbs people tend to get, and errors or crashes"). Same date-
-  // keyed aggregate pattern as the two above -- no per-player identity
-  // attached, just running totals for the day plus a capped sample of raw
-  // error strings (unbounded storage growth from noisy repeated errors
-  // would just bloat the Durable Object for no analytical benefit beyond
-  // a representative sample).
-  async recordAnalytics(report) {
-    const dateKey = estDateKey();
-    const key = 'analytics:' + dateKey;
-    // reportCount, not "sessions" -- a single session sends one of these
-    // roughly every ANALYTICS_INTERVAL_MS plus one at game-over, so this
-    // counts CHECKPOINTS, not distinct players (see recordTodayPlayer
-    // above for the actual unique-connection count).
-    const agg = (await this.state.storage.get(key)) || { reportCount: 0, totalPlaySeconds: 0, totalOrbs: 0, errorCount: 0, errorSamples: [] };
-    agg.reportCount++;
-    agg.totalPlaySeconds += typeof report.playSeconds === 'number' ? Math.max(0, report.playSeconds) : 0;
-    agg.totalOrbs += typeof report.orbs === 'number' ? Math.max(0, report.orbs) : 0;
-    if (Array.isArray(report.errors)) {
-      agg.errorCount += report.errors.length;
-      for (const e of report.errors) {
-        if (agg.errorSamples.length < 20) agg.errorSamples.push(String(e).slice(0, 200));
-      }
-    }
-    await this.state.storage.put(key, agg);
-  }
-
-  // UNIQUE COLORS (Alex: "make sure everyone gets a unique color!"). Picking
-  // purely at random from the 6-entry COLORS palette collided constantly --
-  // even at just 2 players, 1-in-6 odds of a repeat every join. Checks every
-  // currently-connected socket's color tag first and picks a free one from
-  // the curated palette; if the room somehow has more than 6 players and the
-  // whole palette is taken, falls back to a procedurally generated distinct
-  // hue rather than silently repeating.
-  pickUniqueColor() {
-    const used = new Set();
-    for (const ws of this.state.getWebSockets()) {
-      const [, colorStr] = this.state.getTags(ws);
-      used.add(Number(colorStr));
-    }
+  pickUniqueColor(peers) {
+    const used = new Set(peers.map(ws => this.metadata(ws).color));
     const free = COLORS.filter(c => !used.has(c));
     if (free.length) return free[Math.floor(Math.random() * free.length)];
-    let hue = Math.random();
-    for (let tries = 0; tries < 50; tries++) {
-      const hex = hslToHex(hue, 0.65, 0.6);
-      if (!used.has(hex)) return hex;
-      hue = (hue + 0.17) % 1;
-    }
-    return COLORS[Math.floor(Math.random() * COLORS.length)];   // give up, accept a repeat
+    let color = hslToHex(Math.random(), 0.65, 0.6);
+    // An odd stride visits each 24-bit color once. At most peers.length
+    // occupied colors can precede the first free one.
+    while (used.has(color)) color = (color + 0x9e3779) & 0xffffff;
+    return color;
   }
 
   async fetch(request) {
-    if (request.headers.get('Upgrade') !== 'websocket') {
+    if (request.method !== 'GET' || request.headers.get('Upgrade')?.toLowerCase() !== 'websocket') {
       return new Response('expected websocket', { status: 426 });
     }
-    const pair = new WebSocketPair();
-    const [client, server] = Object.values(pair);
+    // Serialize the capacity check, daily snapshot and roster publication.
+    // Existing peers cannot see a half-joined player during storage I/O.
+    return this.state.blockConcurrencyWhile(async () => {
+      const peers = this.sockets();
+      if (peers.length >= ROOM_CAPACITY) return new Response('room full', { status: 503 });
+      const id = crypto.randomUUID();
+      const color = this.pickUniqueColor(peers);
+      const date = estDateKey();
+      const key = 'today:' + date;
+      let previous, board;
+      try {
+        [previous, board] = await Promise.all([this.state.storage.get(key), this.state.storage.get('daily:' + date)]);
+      } catch {
+        // An exception escaping blockConcurrencyWhile resets the whole room.
+        return new Response('room storage unavailable', { status: 503 });
+      }
+      // Old deployments stored an array of unique connection IDs.
+      const count = (Array.isArray(previous) ? previous.length : previous || 0) + 1;
+      const [client, server] = Object.values(new WebSocketPair());
+      this.state.acceptWebSocket(server, [id, String(color)]);
+      server.serializeAttachment({ id, color });
+      try {
+        server.send(JSON.stringify({ type: 'welcome', id, color }));
+        for (const ws of peers) {
+          const other = this.metadata(ws);
+          server.send(JSON.stringify({ type: 'join', id: other.id, color: other.color }));
+        }
+        server.send(JSON.stringify({ type: 'dailyboard', date, entries: rankedBoard(board).map(([, row]) => row) }));
+        await this.state.storage.put(key, count);
+      } catch {
+        this.disconnect(server, false);
+        return new Response('could not join room', { status: 503 });
+      }
+      this.broadcast({ type: 'join', id, color }, server);
+      this.broadcast({ type: 'today', count });
+      return new Response(null, { status: 101, webSocket: client });
+    });
+  }
 
-    const id = crypto.randomUUID();
-    const color = this.pickUniqueColor();
-    // Tags let us recover per-socket metadata after hibernation without
-    // keeping a live JS closure around -- see webSocketMessage/Close below.
-    // Color rides along as a SECOND tag so every future state broadcast for
-    // this player can include it (a player's own color is assigned once,
-    // here, and never changes -- no need for clients to keep re-sending it).
-    this.state.acceptWebSocket(server, [id, String(color)]);
-    server.send(JSON.stringify({ type: 'welcome', id, color }));
-
-    // Tell the newcomer about everyone already in the room (with their
-    // colors, so an avatar never has to render in a placeholder color even
-    // for the first frame), and tell everyone already in the room about
-    // the newcomer.
-    for (const ws of this.state.getWebSockets()) {
-      if (ws === server) continue;
-      const [otherId, otherColor] = this.state.getTags(ws);
-      server.send(JSON.stringify({ type: 'join', id: otherId, color: Number(otherColor) }));
-      // We don't retain last-known POSITION server-side (pure relay, no
-      // state authority -- see file header), so a joiner's avatar only
-      // actually appears to others once it sends its first state update.
-      ws.send(JSON.stringify({ type: 'join', id, color }));
-    }
-
-    const { dateKey, board } = await this.loadDailyBoard();
-    server.send(JSON.stringify({ type: 'dailyboard', date: dateKey, entries: this.dailyTop(board) }));
-
-    const playersToday = await this.recordTodayPlayer(id);
-    this.broadcast({ type: 'today', count: playersToday });
-
-    return new Response(null, { status: 101, webSocket: client });
+  metadata(ws) {
+    const saved = ws.deserializeAttachment();
+    if (saved) return saved;
+    // Sockets accepted by the previous deployment only have tags.
+    const tags = this.state.getTags(ws);
+    const color = tags.find(tag => /^\d+$/.test(tag));
+    return { id: tags.find(tag => tag !== color), color: Number(color) };
   }
 
   async webSocketMessage(ws, message) {
+    if (ws.readyState !== 1) return;
+    const meta = this.metadata(ws);
+    if (!meta.id || meta.left) return;
+    const now = Date.now();
+    if (meta.start == null || now - meta.start >= 1000 || now < meta.start) {
+      meta.start = now;
+      meta.count = 0;
+    }
+    if (meta.count >= MAX_MESSAGES_PER_SECOND) return;
+    meta.count++;
+    ws.serializeAttachment(meta); // rate window survives hibernation
+    if (typeof message !== 'string' || message.length > MAX_FRAME_BYTES ||
+        (message.length > MAX_FRAME_BYTES / 3 && encoder.encode(message).length > MAX_FRAME_BYTES)) return;
     let msg;
     try { msg = JSON.parse(message); } catch { return; }
-    const [id, colorStr] = this.state.getTags(ws);
+    if (!msg || typeof msg.type !== 'string') return;
+    const { id, color } = meta;
+    const initials = initialsOf(msg.initials);
+
     if (msg.type === 'state') {
-      // anchor now carries the actual [x,y,z] world position of whatever
-      // building the sender is swinging from (or null), not just a
-      // boolean -- Alex: "we should see each other's webs", which needs
-      // the real anchor point to draw a line to, not just "someone's
-      // swinging."
-      // initials + score ride along here too (leaderboard + name tags) --
-      // same "sender reports its own state, DO just relays" shape as
-      // everything else; no server-side score authority, so a player's
-      // score is only as fresh as their last state packet (~15/sec).
+      if (!vector(msg.pos) || !bounded(msg.yaw, 1e6) || (msg.anchor != null && !vector(msg.anchor))) return;
       this.broadcast({
-        type: 'state', id, color: Number(colorStr), pos: msg.pos, yaw: msg.yaw,
-        anchor: Array.isArray(msg.anchor) ? msg.anchor : null, alive: msg.alive !== false,
-        initials: typeof msg.initials === 'string' ? msg.initials.slice(0, 3).toUpperCase() : '',
-        score: typeof msg.score === 'number' ? msg.score : 0,
+        type: 'state', id, color, pos: msg.pos, yaw: msg.yaw,
+        anchor: msg.anchor ?? null, alive: msg.alive !== false, initials,
+        score: validScore(msg.score) ? msg.score : 0, kills: validScore(msg.kills) ? msg.kills : 0,
       }, ws);
-    } else if (msg.type === 'joust' && typeof msg.victimId === 'string') {
-      this.broadcast({ type: 'jousted', victimId: msg.victimId, byId: id });
-    } else if (msg.type === 'poke' && typeof msg.victimId === 'string') {
-      // Stick-poke (Alex: "all players are carrying a thin jousting stick
-      // ... this allows players to explode each other directly") -- a
-      // second, distinct way to trigger the same instakill/explode effect
-      // as a joust, same "attacker reports, only the named victim acts on
-      // it" shape.
-      this.broadcast({ type: 'poked', victimId: msg.victimId, byId: id });
-    } else if (msg.type === 'knock' && typeof msg.victimId === 'string' && Array.isArray(msg.dir)) {
-      // Regular body-to-body contact (Alex: "we should be able to knock
-      // each other around just like cars") -- same "attacker reports, only
-      // the named victim acts on it" shape as joust, since there's no
-      // server-authoritative physics here for the DO to apply directly.
-      this.broadcast({ type: 'knocked', victimId: msg.victimId, byId: id, dir: msg.dir, momentum: msg.momentum });
-    } else if (msg.type === 'leader' && typeof msg.initials === 'string' && typeof msg.score === 'number') {
-      // Leaderboard-topping announcement (Alex: "whenever someone becomes
-      // a new leader, everyone should see text..."). Same shape as
-      // joust/knock: the client that just became #1 detects that itself
-      // and reports once; broadcast (no exclude) so the new leader ALSO
-      // sees their own banner, same as an attacker sees its own joust
-      // resolve.
-      this.broadcast({ type: 'leader', id, initials: msg.initials.slice(0, 3).toUpperCase(), score: msg.score });
-    } else if (msg.type === 'dailyscore' && typeof msg.initials === 'string' && typeof msg.score === 'number') {
-      // Daily leaderboard entry -- persisted (unlike everything else in this
-      // file), keyed by EST calendar date so it naturally resets at
-      // midnight EST without a cron job (see estDateKey/loadDailyBoard).
-      // Client sends this only when ITS OWN score just beat its own prior
-      // best (see updateLeaderboard in index.html), so this only ever
-      // ratchets up, never down.
-      const { dateKey, board } = await this.loadDailyBoard();
-      const initials = msg.initials.slice(0, 3).toUpperCase();
-      const prev = board[id];
-      // color rides along so the client can render each row in that
-      // player's own game color (Alex: "your game color should show up
-      // in the leaderboard as your text's initial colors").
-      const color = typeof msg.color === 'number' ? msg.color : Number(colorStr);
-      if (!prev || msg.score > prev.score) {
+    } else if (hitTypes.has(msg.type)) {
+      if (typeof msg.victimId !== 'string' || msg.victimId.length !== 36 ||
+          msg.victimId === id || !this.sockets(msg.victimId).length) return;
+      const hit = { type: hitTypes.get(msg.type), victimId: msg.victimId };
+      if (msg.type !== 'armpush') hit.byId = id;
+      if (msg.type === 'shrinktag') hit.byColor = color;
+      if (msg.type === 'armpush' || msg.type === 'knock') {
+        if (!vector(msg.dir, 1.000001)) return;
+        hit.dir = msg.dir;
+        if (msg.type === 'knock' && msg.momentum != null) {
+          if (!bounded(msg.momentum, 1e6) || msg.momentum < 0) return;
+          hit.momentum = msg.momentum;
+        }
+        if (msg.type === 'armpush') {
+          if (msg.speed != null && (!bounded(msg.speed, 1e6) || msg.speed < 0)) return;
+          hit.speed = msg.speed ?? 0;
+        }
+      }
+      this.broadcast(hit);
+    } else if (msg.type === 'leader' && typeof msg.initials === 'string' && validScore(msg.score)) {
+      this.broadcast({ type: 'leader', id, initials, score: msg.score });
+    } else if (msg.type === 'dailyscore' && typeof msg.initials === 'string' && validScore(msg.score)) {
+      const date = estDateKey();
+      const key = 'daily:' + date;
+      const entries = await this.state.storage.transaction(async txn => {
+        const board = await txn.get(key) || {};
+        if (board[id] && board[id].score >= msg.score) return;
         board[id] = { initials, score: msg.score, color };
-        await this.state.storage.put('daily:' + dateKey, board);
+        const top = rankedBoard(board);
+        if (!top.some(([playerId]) => playerId === id)) return;
+        await txn.put(key, Object.fromEntries(top));
+        return top.map(([, row]) => row);
+      });
+      if (entries) this.broadcast({ type: 'dailyboard', date, entries });
+    } else if (msg.type === 'analytics') {
+      const report = msg.report;
+      if (!report || typeof report !== 'object' || Array.isArray(report)) return;
+      const { playSeconds = 0, orbs = 0, errors = [] } = report;
+      if (!bounded(playSeconds, Number.MAX_SAFE_INTEGER) || playSeconds < 0 || !validScore(orbs) ||
+          !Array.isArray(errors) || !errors.every(e => typeof e === 'string')) return;
+      const key = 'analytics:' + estDateKey();
+      await this.state.storage.transaction(async txn => {
+        const agg = await txn.get(key) || { reportCount: 0, totalPlaySeconds: 0, totalOrbs: 0, errorCount: 0, errorSamples: [] };
+        agg.reportCount++;
+        agg.totalPlaySeconds = Math.min(Number.MAX_SAFE_INTEGER, agg.totalPlaySeconds + playSeconds);
+        agg.totalOrbs = Math.min(Number.MAX_SAFE_INTEGER, agg.totalOrbs + orbs);
+        agg.errorCount += errors.length;
+        for (const e of errors.slice(0, 20 - agg.errorSamples.length)) agg.errorSamples.push(e.slice(0, 200));
+        await txn.put(key, agg);
+      });
+    } else if (msg.type === 'pickup' && vector(msg.pos) && validScore(msg.amount ?? 0)) {
+      this.broadcast({ type: 'pickup', pos: msg.pos, amount: msg.amount ?? 0 }, ws);
+    } else if (msg.type === 'effect' && effects.has(msg.name)) {
+      if (msg.world != null && typeof msg.world !== 'boolean') return;
+      const world = msg.world === true;
+      const effect = { type: 'poweractivated', name: msg.name, world, byId: id, color, initials };
+      if (world) {
+        if (msg.pos != null && !vector(msg.pos)) return;
+        effect.pos = msg.pos ?? null;
       }
-      this.broadcast({ type: 'dailyboard', date: dateKey, entries: this.dailyTop(board) });
-    } else if (msg.type === 'analytics' && msg.report && typeof msg.report === 'object') {
-      // Server-side only -- no broadcast, this never needs to reach other
-      // clients (see recordAnalytics above).
-      await this.recordAnalytics(msg.report);
-    } else if (msg.type === 'pickup' && Array.isArray(msg.pos)) {
-      // Orb/coin collection (Alex: "show a floating +N popup AND play a
-      // coin sound every time, for ALL players, not just the collector").
-      // Announcement-only, excluded from the sender (it already applied
-      // its own popup+sound locally) -- same shape as the solo 'effect'
-      // broadcast.
-      this.broadcast({ type: 'pickup', pos: msg.pos, amount: typeof msg.amount === 'number' ? msg.amount : 0 }, ws);
-    } else if (msg.type === 'powerkill' && typeof msg.victimId === 'string') {
-      // Energy blast / pong / bomber instakill -- generalized joust: one
-      // message type instead of three, since the client-side effect (named
-      // victim's own client dies) is identical regardless of WHICH power-up
-      // caused it.
-      this.broadcast({ type: 'powerkilled', victimId: msg.victimId, byId: id });
-    } else if (msg.type === 'shrinktag' && typeof msg.victimId === 'string') {
-      // Shrink-tag: a targeted attack (touch another player to shrink
-      // THEM), not a self/everyone buff -- same shape again, byColor rides
-      // along so bystanders can render "X SHRUNK Y!!" without a lookup.
-      this.broadcast({ type: 'shrinktagged', victimId: msg.victimId, byId: id, byColor: Number(colorStr) });
-    } else if (msg.type === 'armpush' && typeof msg.victimId === 'string' && Array.isArray(msg.dir)) {
-      // VR left-arm-swing physics push (see stepArmSwingPhysics in
-      // index.html) -- same targeted "attacker reports, victim applies"
-      // shape as shrinktag/powerkill. dir/speed are computed entirely on
-      // the swinger's own client from their hand velocity; relayed as-is.
-      this.broadcast({ type: 'armpushed', victimId: msg.victimId, dir: msg.dir, speed: typeof msg.speed === 'number' ? msg.speed : 0 });
-    } else if (msg.type === 'effect' && typeof msg.name === 'string') {
-      // Power-up orb system (Alex's "Delegation Manifest" item 14). SOLO
-      // triggers (solid orb) apply instantly on the toucher's own client
-      // (see triggerSoloEffect in index.html) -- this broadcast is
-      // announcement-only, so it's excluded from the sender like 'state'.
-      // EVERYONE triggers (halo orb) carry the actual effect and go to
-      // ALL sockets including the sender, same no-exclude shape as
-      // joust/knock, so every client (sender included) applies it from one
-      // consistent code path.
-      // initials rides along so the banner can attribute "who" instead of
-      // just a color name (Alex: "It should use my initials, not green").
-      const effectInitials = typeof msg.initials === 'string' ? msg.initials.slice(0, 3).toUpperCase() : '';
-      if (msg.world) {
-        this.broadcast({ type: 'poweractivated', name: msg.name, world: true, byId: id, color: Number(colorStr), initials: effectInitials, pos: Array.isArray(msg.pos) ? msg.pos : null });
-      } else {
-        this.broadcast({ type: 'poweractivated', name: msg.name, world: false, byId: id, color: Number(colorStr), initials: effectInitials }, ws);
-      }
+      this.broadcast(effect, world ? null : ws);
     }
   }
 
-  async webSocketClose(ws) {
-    const [id] = this.state.getTags(ws);
-    this.broadcast({ type: 'leave', id }, ws);
+  disconnect(ws, announce = true) {
+    const meta = this.metadata(ws);
+    if (meta.left) return;
+    ws.serializeAttachment({ ...meta, left: true });
+    try { ws.close(1000, 'disconnected'); } catch { /* already closed */ }
+    if (announce && meta.id) this.broadcast({ type: 'leave', id: meta.id }, ws);
   }
-  async webSocketError(ws) {
-    const [id] = this.state.getTags(ws);
-    this.broadcast({ type: 'leave', id }, ws);
-  }
+
+  webSocketClose(ws) { this.disconnect(ws); }
+  webSocketError(ws) { this.disconnect(ws); }
 
   broadcast(obj, exclude) {
     const json = JSON.stringify(obj);
-    for (const ws of this.state.getWebSockets()) {
+    const failed = [];
+    for (const ws of this.sockets()) {
       if (ws === exclude) continue;
-      try { ws.send(json); } catch { /* socket already gone -- hibernation cleans it up */ }
+      try { ws.send(json); } catch { failed.push(ws); }
     }
+    for (const ws of failed) this.disconnect(ws);
   }
 }
 
