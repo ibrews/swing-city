@@ -1,0 +1,11 @@
+--- a/index.html
++++ b/index.html
+@@ -5423,7 +5423,7 @@
+   xrLeftPinchPrev = leftPinchNow;
+   if (rightPinchNow && !xrRightPinchPrev) {
+     const nowMs = performance.now();
+-    if (nowMs - xrRightPinchLastStart < 400) yaw -= ABOUT_FACE_ANGLE;   // 180° about-face; one comfort turn, not a spin
++    if (nowMs - xrRightPinchLastStart < 100) yaw -= ABOUT_FACE_ANGLE;   // 180° about-face; one comfort turn, not a spin
+     xrRightPinchLastStart = nowMs;
+   }
+   xrRightPinchPrev = rightPinchNow;

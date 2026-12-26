@@ -1,0 +1,11 @@
+--- a/index.html
++++ b/index.html
+@@ -5210,7 +5210,7 @@
+ // Same two-starts-within-400ms shape as the left hand; each pinch still
+ // fires its web tap, the about-face rides on the second start.
+ let xrRightPinchPrev = false, xrRightPinchLastStart = -1e9;
+-const ABOUT_FACE_ANGLE = Math.PI;
++const ABOUT_FACE_ANGLE = Math.PI / 2;
+ const xrKeys = {};
+ // Right-stick scheme: see the ROUND 9 CALIBRATION ANCHOR comment further
+ // down (right before the cameraMode==='third' branch) for the actual,
