@@ -72,26 +72,110 @@ check('right pinch → fires web (xrWebHeld)', s4.held === true && s4.W === fals
 await page.evaluate(() => window.xrDevice.hands.right.updatePinchValue(0));
 await page.waitForTimeout(400);
 
-// Round 28: two right-pinch STARTS within 400 ms = 180° about-face.
-const yaw0 = await page.evaluate(() => window.__sw.yaw);
-await page.evaluate(() => window.xrDevice.hands.right.updatePinchValue(1));
-await page.waitForTimeout(120);
-await page.evaluate(() => window.xrDevice.hands.right.updatePinchValue(0));
-await page.waitForTimeout(120);
-await page.evaluate(() => window.xrDevice.hands.right.updatePinchValue(1));
-await page.waitForTimeout(200);
-await page.evaluate(() => window.xrDevice.hands.right.updatePinchValue(0));
-await page.waitForTimeout(200);
-const yaw1 = await page.evaluate(() => window.__sw.yaw);
-const turned = Math.abs(Math.abs(yaw1 - yaw0) - Math.PI);
-check('double-pinch right → 180° about-face', turned < 0.01, `yaw ${yaw0.toFixed(3)} → ${yaw1.toFixed(3)}`);
-await page.waitForTimeout(600);
-await page.evaluate(() => window.xrDevice.hands.right.updatePinchValue(1));
-await page.waitForTimeout(300);
-await page.evaluate(() => window.xrDevice.hands.right.updatePinchValue(0));
-await page.waitForTimeout(200);
-const yaw2 = await page.evaluate(() => window.__sw.yaw);
-check('single right pinch does NOT turn', Math.abs(yaw2 - yaw1) < 1e-6, `yaw ${yaw1.toFixed(3)} → ${yaw2.toFixed(3)}`);
+// Round 28: two right-pinch STARTS within 400 ms = 180 degree about-face.
+// Run in one page.evaluate on the session's frames, like stepXR. CDP
+// round trips and the throttled window loop can eat the whole window.
+const drivePinches = async ({ plan, endAt, minGap = 0 }) => {
+  const hand = window.xrDevice.hands.right;
+  const session = window.__sw.renderer.xr.getSession();
+  if (!session) throw new Error('XR session ended before pinch plan');
+  // Match stepXR's right pinch devices. A controller trigger only fires the web.
+  const isRightPinch = s => s.handedness === 'right' && s.gamepad &&
+    (s.targetRayMode === 'transient-pointer' || s.hand || s.profiles?.some(p => /hand/i.test(p))
+      || s.gamepad.axes?.length < 2);
+  let yaw0, yawBefore, yawAtStart, t0, prev = false, next = 0, frames = 0, t = 0;
+  const startTimes = [];
+  let frame, timer, onEnd;
+  try {
+    await new Promise((resolve, reject) => {
+      onEnd = () => reject(new Error('XR session ended during pinch plan'));
+      session.addEventListener('end', onEnd);
+      timer = setTimeout(() => reject(new Error('XR pinch plan timed out')), endAt + 10000);
+      let idleSince;
+      const tick = () => {
+        try {
+          if (window.__sw.renderer.xr.getSession() !== session) return onEnd();
+          const now = performance.now();
+          frames++;
+          const buttons = [...session.inputSources].filter(isRightPinch).map(s => s.gamepad.buttons[0]).filter(Boolean);
+          if (!buttons.length) throw new Error('Right pinch button missing');
+          const pressed = buttons.some(b => b.pressed);
+          // The preceding web check also armed the app's double-pinch timer.
+          // Observe a full quiet window before taking the yaw baseline.
+          if (t0 === undefined) {
+            if (pressed || window.__sw.xrWebHeld) idleSince = undefined;
+            else idleSince ??= now;
+            if (idleSince === undefined || now - idleSince < 400) {
+              frame = session.requestAnimationFrame(tick);
+              return;
+            }
+            t0 = now;
+            yaw0 = window.__sw.yaw;
+          }
+          t = now - t0;
+          // Each command must be visible on the following frame and persist
+          // until the next command. A bounce cannot stand in for a later press.
+          if (next && pressed !== Boolean(plan[next - 1][1])) {
+            throw new Error(`Unexpected right pinch state at ${t}ms after command ${next}`);
+          }
+          if (pressed && !prev) {
+            startTimes.push(t);
+            if (startTimes.length === 2) yawAtStart = window.__sw.yaw;
+          }
+          prev = pressed;
+          // Sample before writing. Even overdue transitions need separate
+          // frames, including a final frame to observe the last release.
+          if (next === plan.length) {
+            if (t >= endAt && !pressed && !window.__sw.xrWebHeld) return resolve();
+          } else if (t >= plan[next][0] && (next !== 2 || t - startTimes[0] >= minGap)) {
+            if (next === 2) yawBefore = window.__sw.yaw;
+            hand.updatePinchValue(plan[next][1]);
+            next++;
+          }
+          frame = session.requestAnimationFrame(tick);
+        } catch (err) { reject(err); }
+      };
+      frame = session.requestAnimationFrame(tick);
+    });
+  } finally {
+    clearTimeout(timer);
+    session.removeEventListener('end', onEnd);
+    session.cancelAnimationFrame(frame);
+    hand.updatePinchValue(0);
+  }
+  return { yaw0, yawBefore, yawAtStart, yaw1: window.__sw.yaw, starts: startTimes.length, startTimes, frames, ms: Math.round(t) };
+};
+
+// Gap between the two pinch STARTS. 240 ms sits inside the app's 400 ms
+// window; ABOUT_FACE_GAP_MS=500 widens it past the window, which is the
+// control run that proves the yaw assertion can actually go red.
+const gapMs = Number(process.env.ABOUT_FACE_GAP_MS || 240);
+const pair = { plan: [[0, 1], [120, 0], [gapMs, 1], [gapMs + 200, 0]], endAt: gapMs + 560 };
+const control = gapMs >= 400;
+const minGap = control ? 400 : Math.min(100, gapMs);
+async function measurePair(minGap) {
+  const result = await page.evaluate(drivePinches, { ...pair, minGap });
+  return { ...result, gap: result.startTimes[1] - result.startTimes[0] };
+}
+// The next frame can supply the missing time. Delay only the control or
+// a retry after a short pair. The app and driver sample at different times.
+const borderline = gap => Math.abs(gap - 400) <= 3;
+let dbl = await measurePair(control ? minGap : 0);
+if (dbl.starts === 2 && (dbl.gap < minGap || borderline(dbl.gap))) {
+  dbl = await measurePair(control || dbl.gap < minGap ? minGap : 0);
+}
+// A 100 ms window must fail the default test. The 500 ms control still
+// expects the yaw check to fail, with two verified starts outside the window.
+const validGap = !borderline(dbl.gap) && dbl.gap >= minGap && (control || dbl.gap < 400);
+check('double-pinch right: gesture seen (2 pinch starts)', dbl.starts === 2 && validGap, `rising edges ${dbl.starts} at ${JSON.stringify(dbl.startTimes)}ms, requested gap ${gapMs}ms, ${dbl.frames} frames in ${dbl.ms}ms`);
+const turned = Math.abs(Math.abs(dbl.yawAtStart - dbl.yawBefore) - Math.PI);
+const onSecondStart = Math.abs(dbl.yawBefore - dbl.yaw0) < 1e-6 && Math.abs(dbl.yaw1 - dbl.yawAtStart) < 1e-6;
+check('double-pinch right -> 180 degree about-face', turned < 0.01 && onSecondStart,
+  `yaw ${dbl.yaw0} -> ${dbl.yawBefore} -> ${dbl.yawAtStart} -> ${dbl.yaw1}, gap ${dbl.gap}ms`);
+
+await page.waitForTimeout(600);   // let the app's 400 ms double-tap window lapse
+const sgl = await page.evaluate(drivePinches, { plan: [[0, 1], [300, 0]], endAt: 800 });
+check('single right pinch does NOT turn', sgl.starts === 1 && Math.abs(sgl.yaw1 - sgl.yaw0) < 1e-6, `starts ${sgl.starts} at ${JSON.stringify(sgl.startTimes)}ms, yaw ${sgl.yaw0.toFixed(3)} -> ${sgl.yaw1.toFixed(3)}`);
 
 // Regression: controllers still drive movement via the thumbstick.
 await page.evaluate(() => { window.xrDevice.primaryInputMode = 'controller'; });

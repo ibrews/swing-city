@@ -1,0 +1,17 @@
+--- a/index.html
++++ b/index.html
+@@ -5420,12 +5420,12 @@
+     if (nowMs - xrLeftPinchLastStart < 400) cameraMode = cameraMode === 'first' ? 'third' : 'first';
+     xrLeftPinchLastStart = nowMs;
+   }
+-  xrLeftPinchPrev = leftPinchNow;
+-  if (rightPinchNow && !xrRightPinchPrev) {
++  if (leftPinchNow && !xrLeftPinchPrev) {
+     const nowMs = performance.now();
+     if (nowMs - xrRightPinchLastStart < 400) yaw -= ABOUT_FACE_ANGLE;   // 180° about-face; one comfort turn, not a spin
+     xrRightPinchLastStart = nowMs;
+   }
++  xrLeftPinchPrev = leftPinchNow;
+   xrRightPinchPrev = rightPinchNow;
+   xrWebHeld = held;
+   // THIRD-PERSON-ONLY LEFT-STICK SWAP (Alex: "I just noticed in third

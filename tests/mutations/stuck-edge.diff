@@ -1,0 +1,11 @@
+--- a/index.html
++++ b/index.html
+@@ -5426,7 +5426,7 @@
+     if (nowMs - xrRightPinchLastStart < 400) yaw -= ABOUT_FACE_ANGLE;   // 180° about-face; one comfort turn, not a spin
+     xrRightPinchLastStart = nowMs;
+   }
+-  xrRightPinchPrev = rightPinchNow;
++  xrRightPinchPrev = true;
+   xrWebHeld = held;
+   // THIRD-PERSON-ONLY LEFT-STICK SWAP (Alex: "I just noticed in third
+   // person mode the entire left joystick is inverted. It's great in every
